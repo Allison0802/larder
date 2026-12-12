@@ -1,0 +1,8 @@
+.DS_Store
+.vercel/
+dist/
+node_modules/
+web/config.js
+worker/node_modules/
+worker/.dev.vars
+worker/wrangler.toml

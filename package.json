@@ -1,0 +1,10 @@
+{
+  "name": "larder-shell",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-hosted Larder shell: Vercel frontend + Cloudflare Worker backend.",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/check.mjs"
+  }
+}
