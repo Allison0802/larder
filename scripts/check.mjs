@@ -2,8 +2,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 const root = path.resolve(import.meta.dirname, "..");
-const webPath = path.join(root, "web", "index.html");
-const web = await readFile(webPath, "utf8");
+const web = (await Promise.all(["index.html", "inventory.mjs", "groceries.mjs", "cooking.mjs"]
+  .map(file => readFile(path.join(root, "web", file), "utf8")))).join("\n");
 
 const forbidden = [
   "AIza",

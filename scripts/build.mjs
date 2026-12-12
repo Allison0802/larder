@@ -13,7 +13,7 @@ const dist = path.join(root, "dist");
 
 await rm(dist, { recursive: true, force: true });
 await mkdir(dist, { recursive: true });
-for (const name of ["index.html", "manifest.json", "icon.png"]) {
+for (const name of ["index.html", "manifest.json", "icon.png", "larder.css", "inventory.mjs", "groceries.mjs", "cooking.mjs"]) {
   await cp(path.join(web, name), path.join(dist, name));
 }
 await writeFile(

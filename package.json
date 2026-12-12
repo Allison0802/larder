@@ -5,6 +5,13 @@
   "description": "Self-hosted Larder shell: Vercel frontend + Cloudflare Worker backend.",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "check": "node scripts/check.mjs"
+    "check": "node scripts/check.mjs && node scripts/smoke-worker.mjs && node --test scripts/*.test.mjs",
+    "check:mobile": "node scripts/mobile.mjs"
+  },
+  "devDependencies": {
+    "@babel/standalone": "7.28.5",
+    "playwright-core": "1.61.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
   }
 }

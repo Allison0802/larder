@@ -13,43 +13,7 @@
 
 <script src="/config.js"></script>
 
-<style>
-:root {
-  --paper:#FAFAF9; --paper-2:#F1F0EE; --card:#FFFFFF;
-  --ink:#111111; --ink-2:#555555; --ink-3:#9A9A98;
-  --rule:#E7E6E3; --rule-soft:#EFEEEB;
-  --warn:#8A6B1F; --warn-soft:#F3EBD3;
-  --good:#4F6B43; --good-soft:#E5EBDD;
-  --bad:#8B2A1C; --bad-soft:#F0DBD5;
-  --sans:'Inter',-apple-system,sans-serif;
-  --mono:'Inter',ui-monospace,monospace;
-}
-*{box-sizing:border-box;margin:0;padding:0}
-html, body {
-  margin: 0 !important; padding: 0 !important;
-  height: auto !important; overflow: visible !important;
-  background: var(--paper); color: var(--ink);
-  font-family: var(--sans); -webkit-font-smoothing: antialiased;
-}
-#root, #app {
-  width: 100% !important; max-width: 480px !important;
-  margin: 0 auto !important;
-  height: auto !important;
-  overflow: visible !important;
-  display: block !important;
-}
-button{font-family:inherit;cursor:pointer}
-input,select,textarea{font-family:inherit;color:var(--ink)}
-input:focus,select:focus,textarea:focus,button:focus{outline:none}
-::placeholder{color:var(--ink-3);opacity:1}
-@keyframes spin{to{transform:rotate(360deg)}}
-@keyframes fadein{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.4}}
-.spin{animation:spin 1s linear infinite}
-.fadein{animation:fadein .25s ease-out}
-.pulse{animation:pulse 1.6s ease-in-out infinite}
-.scroll{overflow-y:auto;-webkit-overflow-scrolling:touch}
-</style>
+<link rel="stylesheet" href="/larder.css">
 </head>
 <body>
 <div id="root"><div id="app"></div></div>
@@ -59,8 +23,20 @@ input:focus,select:focus,textarea:focus,button:focus{outline:none}
 <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
 <script src="https://unpkg.com/@babel/standalone@7.28.5/babel.min.js"></script>
 
-<script type="text/babel" data-presets="env,react">
-const { useState, useEffect, useRef, cloneElement } = React;
+<script type="text/babel" data-type="module" data-presets="react">
+import { inventoryStore, localDate, group, daysUntil, byDate } from "./inventory.mjs";
+import {
+  parseList,
+  numeric,
+  adjust,
+  draft,
+  reviewBatches,
+  remember,
+  extraction,
+  receiptImage,
+} from "./groceries.mjs";
+import { available, recipeRequest, parseRecipes, matchRecipe, applyMeal } from "./cooking.mjs";
+const { useState, useEffect, useRef, useSyncExternalStore } = React;
 
 /* ── Larder API helpers ── */
 const API_BASE_URL = (window.LARDER_CONFIG?.apiBaseUrl || "").replace(/\/$/, "");
@@ -75,65 +51,77 @@ function getAccessKey() {
   return key;
 }
 
+const cacheKey = "larder:" + API_BASE_URL + ":";
+function cached(name, fallback, storage = localStorage) {
+  try {
+    return JSON.parse(storage.getItem(cacheKey + name)) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+function store(name, data, storage = localStorage) {
+  try {
+    if (data == null) storage.removeItem(cacheKey + name);
+    else storage.setItem(cacheKey + name, JSON.stringify(data));
+  } catch {
+    /* Private browsing or full storage. In-memory work stays available. */
+  }
+}
+const counts = cached("counts", {});
+function count(key) {
+  counts[key] = (counts[key] || 0) + 1;
+  store("counts", counts);
+}
 async function api(path, options = {}) {
   if (!API_BASE_URL) throw new Error("Larder API is not configured.");
   const accessKey = getAccessKey();
   if (!accessKey) throw new Error("Larder access key is required.");
+  if (path === "/api/items" && !options.method) count("reads");
   const resp = await fetch(API_BASE_URL + path, {
+    cache: "no-store",
     ...options,
-    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${accessKey}`, ...(options.headers || {}) },
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + accessKey },
   });
-  const data = await resp.json().catch(() => ({}));
   if (resp.status === 401) localStorage.removeItem(ACCESS_KEY_STORAGE);
-  if (!resp.ok) throw new Error(data.error || `API request failed (${resp.status})`);
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data?.error || "Request failed (" + resp.status + ")");
   return data;
 }
-
-async function saveItems(items) { await api("/api/items", { method:"PUT", body:JSON.stringify(items) }); }
-async function loadItems() { return api("/api/items"); }
-function subscribeItems(cb) {
-  let stopped = false;
-  const poll = async () => {
-    if (stopped) return;
-    try { cb(await loadItems()); } catch (e) { console.warn("Sync failed:", e.message); }
-  };
-  poll();
-  const id = setInterval(poll, 5000);
-  return () => { stopped = true; clearInterval(id); };
-}
-async function savePrefs(prefs) { await api("/api/prefs", { method:"PUT", body:JSON.stringify(prefs) }); }
-async function loadPrefs() { return api("/api/prefs"); }
-
-async function callGemini(prompt, imagePart = null, maxTokens = 8192) {
-  const data = await api("/api/gemini", {
+const put = (path, data) => api(path, { method: "PUT", body: JSON.stringify(data) });
+const inventory = inventoryStore(
+  () => api("/api/items"),
+  (items) => put("/api/items", items),
+);
+async function gemini(prompt, imagePart = null, kind = "scans") {
+  count(kind);
+  const result = await api("/api/gemini", {
     method: "POST",
-    body: JSON.stringify({ prompt, imagePart, maxTokens }),
+    body: JSON.stringify({ prompt, imagePart }),
   });
-  return data.text || "";
+  if (typeof result?.text !== "string") throw new Error("Unreadable response. Please retry.");
+  return result;
 }
 
-/* ── Helpers ── */
-function daysUntil(d) { if (!d) return 999; const n = new Date(); n.setHours(0,0,0,0); const e = new Date(d); e.setHours(0,0,0,0); return Math.ceil((e-n)/86400000); }
-function expiryTone(d) { if (d <= 1) return "bad"; if (d <= 4) return "warn"; return "good"; }
-function expiryLabel(d) { if (d < 0) return "Expired · " + Math.abs(d) + "d"; if (d === 0) return "Today"; if (d === 1) return "Tomorrow"; if (d < 7) return d + " days"; if (d < 30) return Math.round(d/7) + " wk"; return Math.round(d/30) + " mo"; }
-function genId() { return Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
-function toInputDate(d) { if (!d) return ""; return new Date(d).toISOString().split("T")[0]; }
-function fromNow(d) { return new Date(Date.now() + d*86400000).toISOString().split("T")[0]; }
-function resizeImage(url, maxW=1600) { return new Promise(r => { const img = new Image(); img.onload = () => { if (img.width <= maxW) { r(url); return; } const s = maxW/img.width, c = document.createElement("canvas"); c.width=maxW; c.height=img.height*s; c.getContext("2d").drawImage(img,0,0,c.width,c.height); r(c.toDataURL("image/jpeg",0.85)); }; img.src=url; }); }
-
-const ToneColors = { bad:{fg:"var(--bad)",bg:"var(--bad-soft)"}, warn:{fg:"var(--warn)",bg:"var(--warn-soft)"}, good:{fg:"var(--good)",bg:"var(--good-soft)"}, ink:{fg:"var(--ink)",bg:"var(--paper-2)"} };
 const STORAGE_LOCATIONS = [
-  { key:"fridge",  label:"Fridge"  },
-  { key:"freezer", label:"Freezer" },
-  { key:"pantry",  label:"Pantry"  },
-  { key:"counter", label:"Counter" },
+  { key: "fridge", label: "Fridge" },
+  { key: "freezer", label: "Freezer" },
+  { key: "pantry", label: "Pantry" },
+  { key: "counter", label: "Counter" },
 ];
-const storageInfo = k => STORAGE_LOCATIONS.find(s => s.key === k) || STORAGE_LOCATIONS[2];
+const storageInfo = (k) => STORAGE_LOCATIONS.find((s) => s.key === k) || STORAGE_LOCATIONS[2];
 const CUISINES = [
-  {key:"any",label:"Any"},{key:"chinese",label:"Chinese"},{key:"mexican",label:"Mexican"},
-  {key:"italian",label:"Italian"},{key:"japanese",label:"Japanese"},{key:"korean",label:"Korean"},
-  {key:"indian",label:"Indian"},{key:"thai",label:"Thai"},{key:"vietnamese",label:"Vietnamese"},
-  {key:"french",label:"French"},{key:"mediterranean",label:"Mediterranean"},{key:"american",label:"American"},
+  { key: "any", label: "Any" },
+  { key: "chinese", label: "Chinese" },
+  { key: "mexican", label: "Mexican" },
+  { key: "italian", label: "Italian" },
+  { key: "japanese", label: "Japanese" },
+  { key: "korean", label: "Korean" },
+  { key: "indian", label: "Indian" },
+  { key: "thai", label: "Thai" },
+  { key: "vietnamese", label: "Vietnamese" },
+  { key: "french", label: "French" },
+  { key: "mediterranean", label: "Mediterranean" },
+  { key: "american", label: "American" },
 ];
 
 const EXPIRY_REF = `FOOD EXPIRATION REFERENCE:
@@ -145,523 +133,1249 @@ BAKERY: Bread(counter) 5-7d/(freezer) 90d, Tortillas 7-10d
 FROZEN: Veg 240-365d, Ice cream 60-90d, Meals 90-180d
 PANTRY: Canned 365-730d, Pasta/Rice 365-730d, Nuts 30-60d, Oil 180-365d, Honey 730d+, Spices 365-1095d`;
 
-const SYS_SCAN = `You are a grocery scanner. Extract food items from the input. Respond ONLY with a valid JSON array, no markdown. Each item: {name, quantity, category(produce/dairy/meat/seafood/bakery/frozen/beverage/snack/condiment/grain/canned/other), storage(fridge/freezer/pantry/counter), expiryDays(int)}. If receipt has both Chinese and English, use Chinese names. Ignore category headers, bullet points, (手写) annotations.\n\n${EXPIRY_REF}`;
+const SCANNER = "scan-v1";
+const SYS_SCAN = `Extract groceries. Return only a JSON array of {name,quantity,category,storage,expiryDays}. Preserve English and Chinese names. Ignore non-food items. Use fridge, freezer, pantry or counter. Keep the quantity and unit as text. Estimate whole days from today, including zero, or null if unknown.\n${EXPIRY_REF}`;
 
-/* ── Shared UI ── */
-const inputStyle = { width:"100%", padding:"11px 12px", borderRadius:8, border:"1px solid var(--rule)", background:"var(--card)", color:"var(--ink)", fontSize:14, boxSizing:"border-box" };
-
-function Btn({ kind="primary", size="md", icon, children, fullWidth, disabled, onClick, style:x }) {
-  const sz = {sm:{px:10,py:6,fs:12,gap:6,ic:14},md:{px:14,py:11,fs:14,gap:8,ic:16},lg:{px:18,py:14,fs:15,gap:10,ic:18}}[size];
-  const kd = {primary:{bg:"var(--ink)",fg:"#FAF6EE",bd:"var(--ink)"},accent:{bg:"#111",fg:"#FFF8F2",bd:"#111"},ghost:{bg:"transparent",fg:"var(--ink)",bd:"var(--rule)"},soft:{bg:"var(--paper-2)",fg:"var(--ink)",bd:"transparent"}}[kind];
-  return <button disabled={disabled} onClick={onClick} style={{display:"inline-flex",alignItems:"center",justifyContent:"center",gap:sz.gap,padding:`${sz.py}px ${sz.px}px`,borderRadius:999,border:`1px solid ${kd.bd}`,background:kd.bg,color:kd.fg,fontWeight:500,fontSize:sz.fs,cursor:disabled?"not-allowed":"pointer",opacity:disabled?0.55:1,width:fullWidth?"100%":"auto",lineHeight:1,...x}}>{icon&&cloneElement(icon,{size:sz.ic})}{children}</button>;
-}
-function MySelect({ children, style, ...p }) {
-  return <div style={{position:"relative"}}><select {...p} style={{...inputStyle,appearance:"none",WebkitAppearance:"none",paddingRight:32,cursor:"pointer",...style}}>{children}</select><svg width="10" height="6" viewBox="0 0 10 6" style={{position:"absolute",right:12,top:"50%",transform:"translateY(-50%)",pointerEvents:"none"}}><path d="M1 1l4 4 4-4" stroke="var(--ink-3)" strokeWidth="1.5" fill="none" strokeLinecap="round" strokeLinejoin="round"/></svg></div>;
-}
-function SectionHead({ title, sub, action }) {
-  return <div style={{display:"flex",alignItems:"flex-end",justifyContent:"space-between",marginBottom:18,gap:12}}><div><h2 style={{fontWeight:600,fontSize:22,lineHeight:1.1,margin:0,letterSpacing:"-0.02em"}}>{title}</h2>{sub&&<div style={{marginTop:6,color:"var(--ink-3)",fontSize:13}}>{sub}</div>}</div>{action}</div>;
-}
-function RuleStrip({ label, right, style }) {
-  return <div style={{display:"flex",alignItems:"center",gap:8,fontSize:11,fontWeight:500,color:"var(--ink-3)",...style}}><span>{label}</span><span style={{flex:1,height:1,background:"var(--rule)"}}/>{right&&<span>{right}</span>}</div>;
-}
-function Tag({ tone="ink", children, mono }) {
-  const c = ToneColors[tone]||ToneColors.ink;
-  return <span style={{display:"inline-flex",alignItems:"center",gap:4,fontSize:11,fontWeight:500,padding:"4px 8px",borderRadius:4,background:c.bg,color:c.fg,letterSpacing:mono?"0.04em":"0"}}>{children}</span>;
-}
-
-/* Simple SVG icons */
-function Ic({size=20,sw=1.5,children,...r}){return<svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round" {...r}>{children}</svg>}
-const IconCamera  = p => <Ic {...p}><path d="M4 8.5h3l1.5-2.5h7L17 8.5h3v10H4z"/><circle cx="12" cy="13" r="3.2"/></Ic>;
-const IconBasket  = p => <Ic {...p}><path d="M3.5 9h17l-1.4 10.2a1.5 1.5 0 0 1-1.5 1.3H6.4a1.5 1.5 0 0 1-1.5-1.3L3.5 9z"/><path d="M8 9l4-5.5M16 9l-4-5.5"/></Ic>;
-const IconChef    = p => <Ic {...p}><path d="M6 12V19a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-7"/><path d="M6 12a3.5 3.5 0 1 1 1.5-6.7A3.5 3.5 0 0 1 12 3.5a3.5 3.5 0 0 1 4.5 1.8A3.5 3.5 0 1 1 18 12"/></Ic>;
-const IconGear    = p => <Ic {...p}><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></Ic>;
-const IconPlus    = p => <Ic {...p}><path d="M12 5v14M5 12h14"/></Ic>;
-const IconClose   = p => <Ic {...p}><path d="M6 6l12 12M18 6L6 18"/></Ic>;
-const IconCheck   = p => <Ic {...p}><path d="M5 12.5l4.5 4.5L19 7.5"/></Ic>;
-const IconEdit    = p => <Ic {...p}><path d="M4 20h4l11-11-4-4L4 16v4z"/><path d="M14 6l4 4"/></Ic>;
-const IconTrash   = p => <Ic {...p}><path d="M4 7h16"/><path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/><path d="M6 7l1 12a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-12"/></Ic>;
-const IconSearch  = p => <Ic {...p}><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4 4"/></Ic>;
-const IconUpload  = p => <Ic {...p}><path d="M12 16V5M7 9l5-5 5 5M4 18v2h16v-2"/></Ic>;
-const IconAlert   = p => <Ic {...p}><path d="M12 4l10 17H2L12 4zM12 10v5"/><circle cx="12" cy="18" r="0.6" fill="currentColor"/></Ic>;
-const IconLoader  = p => <Ic {...p}><path d="M12 3v4M12 17v4M5 12H1M23 12h-4M18.4 18.4l-2.8-2.8M8.4 8.4L5.6 5.6M5.6 18.4l2.8-2.8M15.6 8.4l2.8-2.8"/></Ic>;
-const IconText    = p => <Ic {...p}><path d="M5 6h14M5 12h14M5 18h9"/></Ic>;
-const IconSparkle = p => <Ic {...p}><path d="M12 3l1.8 5.4L19 10l-5.2 1.6L12 17l-1.8-5.4L5 10l5.2-1.6L12 3z"/><path d="M19 17l.7 2 2 .5-2 .5L19 22l-.7-2-2-.5 2-.5L19 17z"/></Ic>;
-const IconChevron = p => <Ic {...p}><path d="M9 6l6 6-6 6"/></Ic>;
-
-/* ── SCAN TAB ── */
-function ScanTab({ onAddItems }) {
-  const [mode, setMode] = useState("image");
-  const [preview, setPreview] = useState(null);
-  const [textInput, setTextInput] = useState("");
-  const [scanning, setScanning] = useState(false);
-  const [scannedItems, setScannedItems] = useState([]);
-  const [error, setError] = useState("");
-  const fileRef = useRef();
-
-  const handleFile = async (f) => {
-    if (!f) return;
-    setError(""); setScannedItems([]);
-    const reader = new FileReader();
-    reader.onload = async () => setPreview(await resizeImage(reader.result));
-    reader.readAsDataURL(f);
-  };
-
-  useEffect(() => {
-    const h = (e) => {
-      if (mode !== "image") return;
-      for (const it of (e.clipboardData?.items || [])) {
-        if (it.type.startsWith("image/")) { e.preventDefault(); handleFile(it.getAsFile()); return; }
-      }
-    };
-    document.addEventListener("paste", h);
-    return () => document.removeEventListener("paste", h);
-  }, [mode]);
-
-  const processResults = (raw) => {
-    let cleaned = raw.replace(/```json\s?|```/g, "").trim();
-    // If JSON is truncated, try to close it gracefully
-    if (!cleaned.endsWith("]")) {
-      const lastComplete = cleaned.lastIndexOf("},");
-      if (lastComplete !== -1) cleaned = cleaned.slice(0, lastComplete + 1) + "]";
-      else cleaned = cleaned + "]";
-    }
-    return JSON.parse(cleaned).map(it => ({ ...it, id: genId(), addedDate: new Date().toISOString(), expiryDate: fromNow(it.expiryDays || 7) }));
-  };
-
-  const scan = async () => {
-    setScanning(true); setError("");
-    try {
-      let raw;
-      if (mode === "image" && preview) {
-        const b64 = preview.split(",")[1];
-        const mt = preview.startsWith("data:image/png") ? "image/png" : "image/jpeg";
-        const imagePart = { inlineData: { mimeType: mt, data: b64 } };
-        raw = await callGemini(SYS_SCAN + "\n\nExtract all food items from this receipt image.", imagePart);
-      } else {
-        raw = await callGemini(SYS_SCAN + "\n\nHere is a grocery list. Extract every food item, ignoring category headers, bullet points, parenthetical notes, and (手写) annotations. Preserve Chinese names exactly:\n\n" + textInput);
-      }
-      setScannedItems(processResults(raw));
-    } catch (e) { setError("Could not read receipt: " + e.message); }
-    setScanning(false);
-  };
-
-  const removeScanned = id => setScannedItems(p => p.filter(i => i.id !== id));
-  const updateScanned = (id, f, v) => setScannedItems(p => p.map(i => i.id === id ? { ...i, [f]: v } : i));
-  const confirmAll = () => { onAddItems(scannedItems); setScannedItems([]); setPreview(null); setTextInput(""); };
-  const canScan = (mode === "image" ? !!preview : !!textInput.trim()) && !scanning;
-
+function Ic({ size = 20, sw = 1.5, children, ...r }) {
   return (
-    <div style={{ padding:"20px 20px 100px" }}>
-      <SectionHead title="Scan a receipt" sub="Drop a photo, paste an image, or type items by hand." />
-      <div style={{ display:"flex", padding:3, marginBottom:20, background:"var(--paper-2)", borderRadius:999 }}>
-        {[{k:"image",label:"Image",I:IconCamera},{k:"text",label:"Text",I:IconText}].map(({k,label,I}) => (
-          <button key={k} onClick={() => { setMode(k); setError(""); }} style={{ flex:1, display:"flex", alignItems:"center", justifyContent:"center", gap:6, padding:"8px 0", borderRadius:999, border:"none", cursor:"pointer", background:mode===k?"var(--card)":"transparent", color:"var(--ink)", fontSize:13, fontWeight:mode===k?600:400, boxShadow:mode===k?"0 1px 2px rgba(0,0,0,0.08)":"none" }}>
-            <I size={14} /> {label}
-          </button>
-        ))}
-      </div>
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={sw}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      {...r}
+    >
+      {children}
+    </svg>
+  );
+}
+const IconCamera = (p) => (
+  <Ic {...p}>
+    <path d="M4 8.5h3l1.5-2.5h7L17 8.5h3v10H4z" />
+    <circle cx="12" cy="13" r="3.2" />
+  </Ic>
+);
+const IconBasket = (p) => (
+  <Ic {...p}>
+    <path d="M3.5 9h17l-1.4 10.2a1.5 1.5 0 0 1-1.5 1.3H6.4a1.5 1.5 0 0 1-1.5-1.3L3.5 9z" />
+    <path d="M8 9l4-5.5M16 9l-4-5.5" />
+  </Ic>
+);
+const IconChef = (p) => (
+  <Ic {...p}>
+    <path d="M6 12V19a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-7" />
+    <path d="M6 12a3.5 3.5 0 1 1 1.5-6.7A3.5 3.5 0 0 1 12 3.5a3.5 3.5 0 0 1 4.5 1.8A3.5 3.5 0 1 1 18 12" />
+  </Ic>
+);
+const IconGear = (p) => (
+  <Ic {...p}>
+    <circle cx="12" cy="12" r="3" />
+    <path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1" />
+  </Ic>
+);
+const IconPlus = (p) => (
+  <Ic {...p}>
+    <path d="M12 5v14M5 12h14" />
+  </Ic>
+);
+const IconClose = (p) => (
+  <Ic {...p}>
+    <path d="M6 6l12 12M18 6L6 18" />
+  </Ic>
+);
+const IconEdit = (p) => (
+  <Ic {...p}>
+    <path d="M4 20h4l11-11-4-4L4 16v4z" />
+    <path d="M14 6l4 4" />
+  </Ic>
+);
+const IconSearch = (p) => (
+  <Ic {...p}>
+    <circle cx="11" cy="11" r="6.5" />
+    <path d="M16 16l4 4" />
+  </Ic>
+);
+const Refresh = () => (
+  <Ic>
+    <path d="M20 10a8 8 0 1 0-2 8M20 4v6h-6" />
+  </Ic>
+);
+const groups = { review: "Review dates", soon: "Use soon", later: "Later", unknown: "Unknown date" };
 
-      {mode === "image" ? (
-        <div onClick={() => fileRef.current?.click()}
-          onDrop={e => { e.preventDefault(); const f = e.dataTransfer?.files?.[0]; if (f?.type.startsWith("image/")) handleFile(f); }}
-          onDragOver={e => e.preventDefault()}
-          style={{ border:"1.5px dashed var(--rule)", borderRadius:14, padding:preview?12:36, textAlign:"center", cursor:"pointer", background:"var(--card)", marginBottom:16, minHeight:preview?0:200 }}>
-          {preview
-            ? <img src={preview} alt="" style={{ maxHeight:220, width:"100%", objectFit:"contain", borderRadius:8 }} />
-            : <div>
-                <div style={{ width:48, height:48, margin:"0 auto 12px", border:"1px solid var(--rule)", borderRadius:"50%", display:"flex", alignItems:"center", justifyContent:"center", color:"var(--ink-2)" }}><IconUpload size={20}/></div>
-                <div style={{ fontSize:15, fontWeight:600, marginBottom:4 }}>Drop a receipt here</div>
-                <div style={{ color:"var(--ink-3)", fontSize:13 }}>or click · Ctrl+V to paste</div>
-              </div>}
-          <input ref={fileRef} type="file" accept="image/*" style={{ display:"none" }} onChange={e => handleFile(e.target.files?.[0])} />
-        </div>
-      ) : (
-        <textarea value={textInput} onChange={e => setTextInput(e.target.value)}
-          placeholder={"Paste receipt text or grocery list...\n\n• 菠菜\n• 牛奶\n• 鸡蛋"}
-          style={{ ...inputStyle, fontFamily:"monospace", fontSize:12.5, minHeight:200, resize:"vertical", marginBottom:16, padding:14, lineHeight:1.6 }} />
-      )}
+function DateStamp({ item, today }) {
+  const days = daysUntil(item.expiryDate, today);
+  const date =
+    days === null
+      ? "Unknown date"
+      : days === 0
+        ? "Today"
+        : days === 1
+          ? "Tomorrow"
+          : new Date(item.expiryDate + "T12:00:00").toLocaleDateString("en-US", {
+              month: "short",
+              day: "numeric",
+              year: item.expiryDate.slice(0, 4) !== today.slice(0, 4) ? "numeric" : undefined,
+            });
+  return (
+    <span className={"stamp " + group(item, today)}>
+      {date}
+      {days !== null &&
+        (item.estimated || (item.estimated == null && Number.isInteger(item.expiryDays))) &&
+        " · estimated"}
+    </span>
+  );
+}
 
-      {preview && scannedItems.length === 0 && <Btn kind="ghost" size="sm" onClick={() => setPreview(null)} style={{ marginBottom:12 }}>Clear image</Btn>}
-      {scannedItems.length === 0 && <Btn kind="primary" size="lg" fullWidth disabled={!canScan} onClick={scan} icon={scanning ? <IconLoader className="spin"/> : <IconSparkle/>}>{scanning ? "Reading items…" : "Scan receipt"}</Btn>}
-      {error && <p style={{ color:"var(--bad)", marginTop:12, fontSize:13 }}>{error}</p>}
-
-      {scannedItems.length > 0 && (
-        <div style={{ marginTop:24 }} className="fadein">
-          <RuleStrip label={"Found " + scannedItems.length} right="Review & confirm" style={{ marginBottom:12 }} />
-          <div style={{ display:"flex", flexDirection:"column", gap:8, maxHeight:"50vh", overflowY:"auto", paddingRight:4 }}>
-            {scannedItems.map(item => (
-              <div key={item.id} style={{ background:"var(--card)", border:"1px solid var(--rule-soft)", borderRadius:12, padding:12 }}>
-                <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:8 }}>
-                  <div style={{ fontWeight:600, fontSize:15 }}>{item.name}</div>
-                  <button onClick={() => removeScanned(item.id)} style={{ background:"none", border:"none", cursor:"pointer", color:"var(--ink-3)", display:"flex" }}><IconClose size={16}/></button>
-                </div>
-                <div style={{ display:"flex", gap:6, flexWrap:"wrap" }}>
-                  <input value={item.quantity} onChange={e => updateScanned(item.id,"quantity",e.target.value)} style={{ ...inputStyle, width:70, padding:"6px 8px", fontSize:12.5 }} />
-                  <MySelect value={item.storage} onChange={e => updateScanned(item.id,"storage",e.target.value)} style={{ padding:"6px 28px 6px 10px", fontSize:12.5, width:"auto" }}>
-                    {STORAGE_LOCATIONS.map(s => <option key={s.key} value={s.key}>{s.label}</option>)}
-                  </MySelect>
-                  <input type="date" value={toInputDate(item.expiryDate)} onChange={e => updateScanned(item.id,"expiryDate",e.target.value)} style={{ ...inputStyle, padding:"6px 8px", fontSize:12.5, width:"auto" }} />
-                </div>
-              </div>
+function Fields({ item, change }) {
+  const estimated = item.estimated ?? Number.isInteger(item.expiryDays);
+  const field = (key) => (e) =>
+    change({
+      ...item,
+      [key]: e.target.value,
+      combine: undefined,
+      ...(key === "storage" && estimated ? { expiryDate: "", estimated: false } : {}),
+    });
+  return (
+    <div className="stack">
+      <label>
+        Name
+        <input value={item.name} placeholder="Grocery name" onChange={field("name")} />
+      </label>
+      <div className="actions">
+        <label>
+          Quantity
+          <input value={item.quantity ?? ""} placeholder="e.g. 2 bags" onChange={field("quantity")} />
+        </label>
+        <label>
+          Storage
+          <select value={item.storage || "pantry"} onChange={field("storage")}>
+            {STORAGE_LOCATIONS.map((s) => (
+              <option key={s.key} value={s.key}>
+                {s.label}
+              </option>
             ))}
-          </div>
-          <div style={{ marginTop:14 }}>
-            <Btn kind="accent" size="lg" fullWidth onClick={confirmAll} icon={<IconCheck/>}>Add {scannedItems.length} items to pantry</Btn>
-          </div>
-        </div>
-      )}
+          </select>
+        </label>
+      </div>
+      <label>
+        Date {item.expiryDate && estimated ? "· estimated" : "(optional)"}
+        <input
+          type="date"
+          value={item.expiryDate || ""}
+          onChange={(e) => change({ ...item, expiryDate: e.target.value, estimated: false, combine: undefined })}
+        />
+      </label>
     </div>
   );
 }
 
-/* ── INVENTORY TAB ── */
-function PantryTab({ items, onUpdate, onDelete }) {
-  const [filter, setFilter] = useState("all");
-  const [statusFilter, setStatusFilter] = useState("all");
-  const [search, setSearch] = useState("");
-  const [editId, setEditId] = useState(null);
-  const [editData, setEditData] = useState({});
-  const [showAdd, setShowAdd] = useState(false);
-  const [newItem, setNewItem] = useState({ name:"", quantity:"1", storage:"fridge", expiryDate:fromNow(7), category:"other" });
-
-  const filtered = items.filter(i => {
-    if (filter !== "all" && i.storage !== filter) return false;
-    const d = daysUntil(i.expiryDate);
-    if (statusFilter === "expired" && d >= 0) return false;
-    if (statusFilter === "soon" && !(d >= 0 && d <= 4)) return false;
-    if (statusFilter === "fresh" && d <= 4) return false;
-    if (search && !i.name.toLowerCase().includes(search.toLowerCase())) return false;
-    return true;
-  }).sort((a,b) => daysUntil(a.expiryDate) - daysUntil(b.expiryDate));
-
-  const stC = {
-    all: items.length,
-    expired: items.filter(i => daysUntil(i.expiryDate) < 0).length,
-    soon: items.filter(i => { const d = daysUntil(i.expiryDate); return d >= 0 && d <= 4; }).length,
-    fresh: items.filter(i => daysUntil(i.expiryDate) > 4).length,
-  };
-
-  const addItem = () => {
-    if (!newItem.name.trim()) return;
-    onUpdate(null, { ...newItem, id:genId(), addedDate:new Date().toISOString() });
-    setNewItem({ name:"", quantity:"1", storage:"fridge", expiryDate:fromNow(7), category:"other" });
-    setShowAdd(false);
-  };
-
-  const saveEdit = () => { onUpdate(editId, editData); setEditId(null); };
-  const iconBtn = { background:"none", border:"none", cursor:"pointer", color:"var(--ink-3)", padding:6, display:"flex", borderRadius:6 };
-  const expC = items.filter(i => daysUntil(i.expiryDate) <= 3).length;
-
+function Conflict({ sync }) {
+  const [review, setReview] = useState(false);
+  const local = sync.items,
+    remote = sync.conflict;
+  const ids = [...new Set([...local, ...remote].map((i) => i.id))];
+  const describe = (i) =>
+    i ? [i.name, i.quantity, i.storage, i.expiryDate || "Unknown date"].filter(Boolean).join(" · ") : "Removed";
   return (
-    <div style={{ padding:"20px 20px 40px" }}>
-      <SectionHead title="Inventory"
-        sub={items.length === 0 ? "Empty — scan a receipt to begin." : `${items.length} items · ${expC} need attention`}
-        action={<Btn kind={showAdd?"soft":"primary"} size="sm" icon={showAdd?<IconClose/>:<IconPlus/>} onClick={() => setShowAdd(!showAdd)}>{showAdd?"Close":"Add"}</Btn>}
-      />
-
-      {showAdd && (
-        <div className="fadein" style={{ background:"var(--card)", border:"1px solid var(--rule)", borderRadius:14, padding:14, marginBottom:16 }}>
-          <input placeholder="Item name" value={newItem.name} onChange={e => setNewItem(p => ({...p, name:e.target.value}))} style={{ ...inputStyle, marginBottom:8 }} />
-          <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:8, marginBottom:8 }}>
-            <input placeholder="Qty" value={newItem.quantity} onChange={e => setNewItem(p => ({...p, quantity:e.target.value}))} style={inputStyle} />
-            <MySelect value={newItem.storage} onChange={e => setNewItem(p => ({...p, storage:e.target.value}))}>
-              {STORAGE_LOCATIONS.map(s => <option key={s.key} value={s.key}>{s.label}</option>)}
-            </MySelect>
-          </div>
-          <input type="date" value={newItem.expiryDate} onChange={e => setNewItem(p => ({...p, expiryDate:e.target.value}))} style={{ ...inputStyle, marginBottom:10 }} />
-          <div style={{ display:"flex", gap:8 }}>
-            <Btn kind="primary" size="md" fullWidth onClick={addItem}>Add to pantry</Btn>
-            <Btn kind="ghost" size="md" onClick={() => setShowAdd(false)}>Cancel</Btn>
-          </div>
-        </div>
-      )}
-
-      <div style={{ position:"relative", marginBottom:12 }}>
-        <span style={{ position:"absolute", left:12, top:"50%", transform:"translateY(-50%)", color:"var(--ink-3)", display:"flex" }}><IconSearch size={15}/></span>
-        <input placeholder="Search items" value={search} onChange={e => setSearch(e.target.value)} style={{ ...inputStyle, paddingLeft:36 }} />
-      </div>
-
-      <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:8, marginBottom:18 }}>
-        <MySelect value={filter} onChange={e => setFilter(e.target.value)}>
-          <option value="all">All locations · {items.length}</option>
-          {STORAGE_LOCATIONS.map(s => <option key={s.key} value={s.key}>{s.label} · {items.filter(i => i.storage===s.key).length}</option>)}
-        </MySelect>
-        <MySelect value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
-          <option value="all">Any status · {stC.all}</option>
-          <option value="expired">Expired · {stC.expired}</option>
-          <option value="soon">Use soon · {stC.soon}</option>
-          <option value="fresh">Fresh · {stC.fresh}</option>
-        </MySelect>
-      </div>
-
-      {filtered.length === 0 ? (
-        <div style={{ textAlign:"center", padding:"48px 20px", color:"var(--ink-3)", background:"var(--card)", border:"1px dashed var(--rule)", borderRadius:14 }}>
-          <div style={{ fontSize:15, fontWeight:600, color:"var(--ink-2)", marginBottom:4 }}>Nothing here</div>
-          <div style={{ fontSize:13 }}>Scan a receipt or add manually.</div>
-        </div>
+    <div className="notice stack" role="alert">
+      <strong>Inventory changed on another device</strong>
+      <p>Your changes are still here. Review the differences before choosing which inventory to keep.</p>
+      {!review ? (
+        <button onClick={() => setReview(true)}>Review changes</button>
       ) : (
-        <div style={{ background:"var(--card)", border:"1px solid var(--rule-soft)", borderRadius:14, overflow:"hidden" }}>
-          {filtered.map((item, idx) => {
-            const days = daysUntil(item.expiryDate);
-            const tone = expiryTone(days);
-            const c = ToneColors[tone];
-            const si = storageInfo(item.storage);
-            const isLast = idx === filtered.length - 1;
-
-            if (editId === item.id) return (
-              <div key={item.id} style={{ background:"var(--paper)", padding:14, borderBottom:isLast?"none":"1px solid var(--rule-soft)" }}>
-                <input value={editData.name} onChange={e => setEditData(p => ({...p,name:e.target.value}))} style={{ ...inputStyle, marginBottom:8 }} />
-                <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:8, marginBottom:10 }}>
-                  <input value={editData.quantity} onChange={e => setEditData(p => ({...p,quantity:e.target.value}))} style={inputStyle} />
-                  <MySelect value={editData.storage} onChange={e => setEditData(p => ({...p,storage:e.target.value}))}>
-                    {STORAGE_LOCATIONS.map(s => <option key={s.key} value={s.key}>{s.label}</option>)}
-                  </MySelect>
-                </div>
-                <input type="date" value={toInputDate(editData.expiryDate)} onChange={e => setEditData(p => ({...p,expiryDate:e.target.value}))} style={{ ...inputStyle, marginBottom:10 }} />
-                <div style={{ display:"flex", gap:8 }}>
-                  <Btn kind="primary" size="md" fullWidth icon={<IconCheck/>} onClick={saveEdit}>Save</Btn>
-                  <Btn kind="ghost" size="md" onClick={() => setEditId(null)}>Cancel</Btn>
-                </div>
-              </div>
-            );
-
+        <>
+          {ids.map((id) => {
+            const mine = local.find((i) => i.id === id),
+              theirs = remote.find((i) => i.id === id);
+            if (JSON.stringify(mine) === JSON.stringify(theirs)) return null;
             return (
-              <div key={item.id} style={{ display:"grid", gridTemplateColumns:"1fr auto auto", gap:10, alignItems:"center", padding:"14px 14px", borderBottom:isLast?"none":"1px solid var(--rule-soft)" }}>
-                <div>
-                  <div style={{ fontSize:15, fontWeight:500, color:"var(--ink)", textDecoration:days<0?"line-through":"none", textDecorationColor:"var(--bad)" }}>{item.name}</div>
-                  <div style={{ fontSize:12, color:"var(--ink-3)", marginTop:2 }}>{item.quantity} · {si.label}</div>
-                </div>
-                <div style={{ fontSize:12, fontWeight:600, color:c.fg, display:"inline-flex", alignItems:"center", gap:4, padding:"3px 8px", borderRadius:4, background:c.bg, whiteSpace:"nowrap" }}>
-                  {tone==="bad" && <IconAlert size={11}/>}
-                  {expiryLabel(days)}
-                </div>
-                <div style={{ display:"flex", gap:2 }}>
-                  <button onClick={() => { setEditId(item.id); setEditData({...item}); }} style={iconBtn}><IconEdit size={15}/></button>
-                  <button onClick={() => onDelete(item.id)} style={{ ...iconBtn, color:"var(--bad)" }}><IconTrash size={15}/></button>
-                </div>
+              <div key={id}>
+                <b>Yours</b> · {describe(mine)}
+                <br />
+                <b>Remote</b> · {describe(theirs)}
               </div>
             );
           })}
-        </div>
+          <button onClick={inventory.useRemote}>Use remote and discard pending changes</button>
+          <button className="alert" onClick={inventory.retry}>
+            Replace remote with mine
+          </button>
+        </>
       )}
     </div>
   );
 }
 
-/* ── RECIPES TAB ── */
-function RecipesTab({ items, defaultCuisine }) {
-  const [recipes, setRecipes] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [expanded, setExpanded] = useState(null);
-  const [cuisine, setCuisine] = useState(defaultCuisine || "any");
-  const [error, setError] = useState("");
-  useEffect(() => setCuisine(defaultCuisine || "any"), [defaultCuisine]);
-
-  const expiring = items.filter(i => { const d = daysUntil(i.expiryDate); return d >= 0 && d <= 4; });
-
-  const getRecipes = async () => {
-    if (!items.length) return;
-    setLoading(true); setError("");
-    try {
-      const list = [...items].sort((a,b) => daysUntil(a.expiryDate)-daysUntil(b.expiryDate))
-        .map(i => `${i.name} (qty:${i.quantity}, expires:${expiryLabel(daysUntil(i.expiryDate))})`).join("\n");
-      const cn = cuisine !== "any" ? ` All recipes MUST be ${cuisine} cuisine.` : "";
-      const sys = `You are a helpful chef. Suggest 3 recipes prioritizing items expiring soonest.${cn} Respond ONLY with a valid JSON array: [{title,time,difficulty,usesExpiring:string[],ingredients:string[],steps:string[]}]. No markdown.`;
-      const raw = await callGemini(sys + "\n\nMy pantry:\n" + list, null, 8192);
-      let cleaned = raw.replace(/```json\s?|```/g,"").trim();
-      // Handle truncated JSON
-      if (!cleaned.endsWith("]")) {
-        const lastComplete = cleaned.lastIndexOf("},");
-        if (lastComplete !== -1) cleaned = cleaned.slice(0, lastComplete + 1) + "]";
-        else cleaned = cleaned + "]";
-      }
-      const parsed = JSON.parse(cleaned);
-      setRecipes(Array.isArray(parsed) ? parsed : [parsed]);
-    } catch(e) { setError("Failed: " + e.message); }
-    setLoading(false);
-  };
-
-  return (
-    <div style={{ padding:"20px 20px 100px" }}>
-      <SectionHead title="What to cook" sub="Suggestions favor what's about to turn." />
-      {expiring.length > 0 && (
-        <div style={{ background:"var(--warn-soft)", border:"1px solid #E8D397", borderRadius:12, padding:"12px 14px", marginBottom:16 }}>
-          <RuleStrip label="Use soon" right={""+expiring.length} style={{ marginBottom:8, color:"var(--warn)" }} />
-          <div style={{ display:"flex", gap:6, flexWrap:"wrap" }}>
-            {expiring.slice(0,6).map(it => <span key={it.id} style={{ fontSize:12, background:"rgba(255,255,255,0.6)", padding:"3px 9px", borderRadius:999 }}>{it.name}</span>)}
+function PantryTab({ items, today, soon, disabled, canEdit, finish, edit, setEdit, saveEdit, cook, add }) {
+  const [search, setSearch] = useState("");
+  const [location, setLocation] = useState("all");
+  const [status, setStatus] = useState("all");
+  const list = useRef();
+  const filtered = byDate(
+    items.filter(
+      (i) =>
+        (location === "all" || (i.storage || "pantry") === location) &&
+        (status === "all" || group(i, today) === status) &&
+        i.name.toLowerCase().includes(search.trim().toLowerCase()),
+    ),
+    today,
+  );
+  const total = (k) => items.filter((i) => group(i, today) === k).length;
+  function filter(k) {
+    setStatus(k);
+    setSearch("");
+    setLocation("all");
+    list.current.scrollIntoView({ block: "start" });
+  }
+  function step(id, delta) {
+    inventory.change((rows) => rows.map((i) => (i.id === id ? { ...i, quantity: adjust(i.quantity, delta) } : i)));
+  }
+  function row(i) {
+    const q = numeric(i.quantity);
+    const locked = disabled || !!edit;
+    return (
+      <div className="item" key={i.id}>
+        <div className="grow">
+          <strong>{i.name}</strong>
+          <div className="muted">
+            {i.quantity || i.quantity === 0 ? i.quantity : "Qty unknown"} · {storageInfo(i.storage).label}
           </div>
+          <DateStamp item={i} today={today} />
         </div>
+        {q && (
+          <div className="stepper">
+            <button
+              disabled={locked || q.amount <= 1}
+              aria-label={"Decrease " + i.name}
+              onClick={() => step(i.id, -1)}
+            >
+              −
+            </button>
+            <button disabled={locked} aria-label={"Increase " + i.name} onClick={() => step(i.id, 1)}>
+              +
+            </button>
+          </div>
+        )}
+        <button
+          className="plain"
+          disabled={locked || !canEdit}
+          aria-label={"Edit " + i.name}
+          onClick={() => {
+            setEdit(i);
+            window.scrollTo(0, 0);
+          }}
+        >
+          <IconEdit size={18} />
+        </button>
+        <button className="finish" disabled={locked} onClick={() => finish(i)}>
+          Finished
+        </button>
+      </div>
+    );
+  }
+  return (
+    <main>
+      <div className="between">
+        <h1>Inventory</h1>
+        <span className="muted">{items.length} on hand</span>
+      </div>
+      {edit && (
+        <fieldset className="stack panel" disabled={disabled}>
+          <h2>Edit grocery</h2>
+          <Fields item={edit} change={setEdit} />
+          <div className="actions">
+            <button onClick={() => setEdit(null)}>Cancel</button>
+            <button className="primary" disabled={!edit.name.trim()} onClick={saveEdit}>
+              Save changes
+            </button>
+          </div>
+        </fieldset>
       )}
-      <RuleStrip label="Cuisine" style={{ marginBottom:10 }} />
-      <div style={{ display:"flex", gap:6, flexWrap:"wrap", marginBottom:16 }}>
-        {CUISINES.map(c => (
-          <button key={c.key} onClick={() => setCuisine(c.key)} style={{ padding:"6px 12px", borderRadius:999, border:`1px solid ${cuisine===c.key?"var(--ink)":"var(--rule)"}`, background:cuisine===c.key?"var(--ink)":"var(--card)", color:cuisine===c.key?"#FAF6EE":"var(--ink)", fontSize:12.5, fontWeight:500, cursor:"pointer" }}>{c.label}</button>
-        ))}
-      </div>
-      <Btn kind="accent" size="lg" fullWidth disabled={loading||!items.length} onClick={getRecipes} icon={loading?<IconLoader className="spin"/>:<IconChef/>}>
-        {loading?"Cooking up ideas…":recipes.length?"Suggest more":"Suggest recipes"}
-      </Btn>
-      {error && <div style={{ marginTop:12, padding:"10px 14px", background:"var(--bad-soft)", color:"var(--bad)", borderRadius:10, fontSize:13 }}>{error}</div>}
-      <div style={{ marginTop:20, display:"flex", flexDirection:"column", gap:12 }}>
-        {recipes.map((r,idx) => {
-          const open = expanded === idx;
-          return (
-            <div key={idx} onClick={() => setExpanded(open?null:idx)} className="fadein"
-              style={{ background:"var(--card)", border:"1px solid var(--rule-soft)", borderRadius:14, padding:16, cursor:"pointer" }}>
-              <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start" }}>
-                <div>
-                  <div style={{ fontSize:11, color:"var(--ink-3)" }}>{r.time} · {r.difficulty}</div>
-                  <div style={{ fontSize:17, fontWeight:600, marginTop:4, lineHeight:1.25 }}>{r.title}</div>
-                </div>
-                <span style={{ display:"flex", alignItems:"center", justifyContent:"center", width:28, height:28, borderRadius:"50%", border:"1px solid var(--rule)", color:"var(--ink-2)", flexShrink:0, transform:open?"rotate(90deg)":"rotate(0deg)", transition:"transform 200ms" }}><IconChevron size={14}/></span>
-              </div>
-              {r.usesExpiring?.length > 0 && <div style={{ display:"flex", gap:6, flexWrap:"wrap", marginTop:10 }}>{r.usesExpiring.map((u,j) => <Tag key={j} tone="warn" mono>· {u}</Tag>)}</div>}
-              {open && (
-                <div className="fadein" style={{ marginTop:14, paddingTop:14, borderTop:"1px solid var(--rule-soft)" }}>
-                  <RuleStrip label="Ingredients" style={{ marginBottom:8 }} />
-                  {(r.ingredients||[]).map((ing,j) => <div key={j} style={{ fontSize:13.5, padding:"5px 0", display:"flex", gap:8 }}><span style={{ color:"var(--ink-3)" }}>·</span>{ing}</div>)}
-                  <RuleStrip label="Method" style={{ marginTop:16, marginBottom:8 }} />
-                  {(r.steps||[]).map((s,j) => <div key={j} style={{ fontSize:13.5, padding:"6px 0", display:"grid", gridTemplateColumns:"20px 1fr", gap:10, lineHeight:1.5 }}><span style={{ color:"var(--ink-3)", fontSize:12 }}>{j+1}</span><span>{s}</span></div>)}
-                </div>
-              )}
+      {!items.length ? (
+        <div className="panel stack">
+          <h2>Your inventory is empty</h2>
+          <button className="primary" onClick={add}>
+            Add groceries
+          </button>
+        </div>
+      ) : (
+        <>
+          <section className="shelf">
+            <div className="between">
+              <h2>Use soon · {soon.length}</h2>
+              <button className="plain review" onClick={() => filter("review")}>
+                Review dates · {total("review")}
+              </button>
             </div>
-          );
-        })}
-      </div>
-    </div>
+            <div>{soon.slice(0, 3).map(row)}</div>
+            {soon.length === 0 ? (
+              <p className="muted">Nothing due in the next four days.</p>
+            ) : (
+              <>
+                {soon.length > 3 && (
+                  <button className="plain" onClick={() => filter("soon")}>
+                    See all {soon.length}
+                  </button>
+                )}
+                <button className="primary cook" disabled={disabled || !!edit} onClick={cook}>
+                  <IconChef /> Cook with these
+                </button>
+              </>
+            )}
+          </section>
+          <section className="stack" ref={list} style={{ scrollMarginTop: 72 }}>
+            <h2>All groceries</h2>
+            <div className="search">
+              <IconSearch />
+              <input
+                type="search"
+                placeholder="Search items"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
+            <div className="actions">
+              <select aria-label="Location" value={location} onChange={(e) => setLocation(e.target.value)}>
+                <option value="all">All locations</option>
+                {STORAGE_LOCATIONS.map((s) => (
+                  <option key={s.key} value={s.key}>
+                    {s.label} · {items.filter((i) => (i.storage || "pantry") === s.key).length}
+                  </option>
+                ))}
+              </select>
+              <select aria-label="Status" value={status} onChange={(e) => setStatus(e.target.value)}>
+                <option value="all">Any status</option>
+                {Object.entries(groups).map(([k, label]) => (
+                  <option key={k} value={k}>
+                    {label} · {total(k)}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>{filtered.length ? filtered.map(row) : <p>No matching groceries.</p>}</div>
+          </section>
+        </>
+      )}
+    </main>
   );
 }
 
-/* ── SETTINGS TAB ── */
-function SettingsTab({ defaultCuisine, setDefaultCuisine }) {
+function useGroceries(recent, today) {
+  const [restored, setRestored] = useState(() => cached("review", null, sessionStorage));
+  const [mode, setMode] = useState("Recent");
+  const [text, setText] = useState("");
+  const [image, setImage] = useState(null);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [rows, setRows] = useState(() => restored?.rows.map((row) => ({ ...row, combine: undefined })) || []);
+  const [partial, setPartial] = useState(restored?.partial || false);
+  const [incoming, setIncoming] = useState(null);
+  const [source, setSource] = useState(restored?.source || null);
+  const scans = useRef(null);
+  if (!scans.current) scans.current = cached("receipts", []);
+  const sequence = useRef(0);
+  useEffect(() => {
+    store("review", rows.length ? { rows, partial, source } : null, sessionStorage);
+  }, [rows, partial, source]);
+  function cancel() {
+    ++sequence.current;
+    setError("");
+    setBusy("");
+    setIncoming(null);
+  }
+  function choose(next) {
+    if (mode !== next) {
+      cancel();
+      setMode(next);
+    }
+  }
+  async function file(f) {
+    if (!f) return;
+    cancel();
+    const token = sequence.current;
+    setImage(null);
+    setBusy("Opening photo…");
+    try {
+      const photo = await receiptImage(f);
+      if (token === sequence.current) setImage(photo);
+    } catch {
+      if (token === sequence.current) setError("Couldn’t open this photo. Choose a readable image.");
+    } finally {
+      if (token === sequence.current) setBusy("");
+    }
+  }
+  function append(entries) {
+    setRows((previous) => [...previous, ...entries.map((row) => draft(row, recent, today))]);
+  }
+  function review(result) {
+    setRestored(null);
+    setSource(result.fingerprint);
+    setPartial(result.partial);
+    setRows(result.rows.map((row) => draft(row, recent, today)));
+    setIncoming(null);
+  }
+  async function scan() {
+    const token = ++sequence.current;
+    const fingerprint = mode === "Receipt" ? image.fingerprint : null;
+    setError("");
+    setBusy("Reading items…");
+    setIncoming(null);
+    try {
+      const hit = fingerprint && scans.current.find((s) => s.fingerprint === fingerprint && s.version === SCANNER);
+      let result = hit;
+      if (!hit) {
+        const part = fingerprint
+          ? { inlineData: { mimeType: "image/jpeg", data: image.preview.split(",")[1] } }
+          : null;
+        const response = await gemini(SYS_SCAN + (part ? "" : "\nReceipt text follows\n" + text), part);
+        if (token !== sequence.current) return;
+        result = { ...extraction(response), fingerprint, version: SCANNER };
+        if (fingerprint && !result.partial) {
+          scans.current = [result, ...scans.current].slice(0, 20);
+          store("receipts", scans.current);
+        }
+      }
+      if (rows.length) setIncoming(result);
+      else review(result);
+    } catch (e) {
+      if (token === sequence.current) setError("Couldn’t read receipt. " + e.message);
+    } finally {
+      if (token === sequence.current) setBusy("");
+    }
+  }
+  const added = cached("added", []);
+  const repeat = !!source && added.includes(source);
+  function clear() {
+    cancel();
+    setRows([]);
+    setSource(null);
+    setPartial(false);
+    setRestored(null);
+  }
+  function confirmed() {
+    if (source) store("added", [source, ...added.filter((id) => id !== source)].slice(0, 100));
+    clear();
+    setImage(null);
+    setText("");
+    setMode("Recent");
+  }
+  return {
+    mode,
+    choose,
+    text,
+    editText: (v) => {
+      cancel();
+      setText(v);
+    },
+    image,
+    file,
+    busy,
+    error,
+    scan,
+    partial,
+    rows,
+    setRows,
+    append,
+    incoming,
+    review,
+    clear,
+    repeat,
+    confirmed,
+    restored,
+    reused: image && scans.current.some((s) => s.fingerprint === image.fingerprint && s.version === SCANNER),
+  };
+}
+
+function ScanTab({ form, items, recent, submit, disabled, locked }) {
+  const {
+    mode,
+    choose,
+    text,
+    editText,
+    image,
+    file,
+    busy,
+    error,
+    scan,
+    partial,
+    rows,
+    setRows,
+    append,
+    incoming,
+    review,
+    clear,
+    repeat,
+    reused,
+  } = form;
+  const input = useRef();
+  useEffect(() => {
+    if (mode !== "Receipt" || locked) return;
+    function paste(e) {
+      const photo = Array.from(e.clipboardData.files).find((f) => f.type.startsWith("image/"));
+      if (photo) {
+        e.preventDefault();
+        file(photo);
+      }
+    }
+    document.addEventListener("paste", paste);
+    return () => document.removeEventListener("paste", paste);
+  }, [mode, locked]);
+  const { choices } = reviewBatches(items || [], rows);
+  const alreadySaved = !locked && rows.some((row) => items?.some((i) => i.id === row.id));
+  const valid = !alreadySaved && rows.every((row) => row.name.trim());
   return (
-    <div style={{ padding:"20px 20px 100px" }}>
-      <SectionHead title="Settings" />
-      <RuleStrip label="Default cuisine" right="On Recipes" style={{ marginBottom:10 }} />
-      <div style={{ background:"var(--card)", border:"1px solid var(--rule-soft)", borderRadius:12, padding:14, marginBottom:22 }}>
-        <div style={{ display:"flex", gap:6, flexWrap:"wrap" }}>
-          {CUISINES.map(c => (
-            <button key={c.key} onClick={() => { setDefaultCuisine(c.key); savePrefs({ defaultCuisine:c.key }); }}
-              style={{ padding:"6px 12px", borderRadius:999, border:`1px solid ${defaultCuisine===c.key?"var(--ink)":"var(--rule)"}`, background:defaultCuisine===c.key?"var(--ink)":"var(--card)", color:defaultCuisine===c.key?"#FAF6EE":"var(--ink)", fontSize:12.5, fontWeight:500, cursor:"pointer" }}>{c.label}</button>
+    <main>
+      <h1>Add groceries</h1>
+      <fieldset disabled={locked} className="stack">
+        <div className="actions">
+          {["Recent", "Manual", "Paste", "Receipt"].map((k) => (
+            <button
+              key={k}
+              aria-pressed={mode === k}
+              onClick={() => {
+                choose(k);
+                if (k === "Manual" && !rows.length) append([{ name: "", quantity: "1", storage: "fridge" }]);
+              }}
+            >
+              {k}
+            </button>
           ))}
         </div>
-      </div>
-      <RuleStrip label="Sync" style={{ marginBottom:10 }} />
-      <div style={{ background:"var(--card)", border:"1px solid var(--rule-soft)", borderRadius:12, padding:14, marginBottom:22 }}>
-        <div style={{ display:"flex", alignItems:"center", gap:10, marginBottom:6 }}>
-          <span style={{ width:7, height:7, borderRadius:"50%", background:"var(--good)" }} className="pulse" />
-          <span style={{ fontSize:13, fontWeight:500 }}>Cloudflare · sync active</span>
-        </div>
-        <p style={{ fontSize:13, color:"var(--ink-3)", margin:0, lineHeight:1.5 }}>Inventory is stored in your own Cloudflare account and refreshed across devices.</p>
-      </div>
-      <RuleStrip label="About" style={{ marginBottom:10 }} />
-      <div style={{ background:"var(--card)", border:"1px solid var(--rule-soft)", borderRadius:12, padding:14 }}>
-        <div style={{ fontSize:14, fontWeight:500, lineHeight:1.4 }}>A quiet record of what's in the kitchen.</div>
-        <div style={{ marginTop:6, fontSize:13, color:"var(--ink-3)", lineHeight:1.55 }}>Scan a receipt, and we'll guess where each item lives and when it'll turn.</div>
-        <div style={{ marginTop:12, fontSize:11, color:"var(--ink-3)" }}>v2.0 · Larder</div>
-      </div>
-    </div>
+        {mode === "Recent" && (
+          <>
+            <h2>Add recent</h2>
+            {recent.length ? (
+              <div className="wrap">
+                {recent.map((r) => (
+                  <button key={r.name} onClick={() => append([r])}>
+                    <IconPlus size={15} />
+                    {r.name} {r.quantity}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <p className="muted">Groceries you confirm will appear here. Start with Manual, Paste or Receipt.</p>
+            )}
+          </>
+        )}
+        {mode === "Paste" && (
+          <>
+            <label>
+              One grocery per line
+              <textarea
+                rows={5}
+                placeholder={"2 apples\n牛奶 1瓶\nRice 1 kg"}
+                value={text}
+                onChange={(e) => editText(e.target.value)}
+              />
+            </label>
+            <button
+              className="primary"
+              disabled={!text.trim() || !!busy}
+              onClick={() => {
+                append(parseList(text));
+                editText("");
+              }}
+            >
+              Review list
+            </button>
+            <button disabled={!text.trim() || !!busy} onClick={scan}>
+              Read messy receipt text with AI
+            </button>
+          </>
+        )}
+        {mode === "Receipt" && (
+          <>
+            <input
+              hidden
+              type="file"
+              ref={input}
+              accept="image/*"
+              onChange={(e) => {
+                file(e.target.files[0]);
+                e.target.value = "";
+              }}
+            />
+            <button
+              className="photo"
+              onClick={() => input.current.click()}
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                if (!locked) file(e.dataTransfer.files[0]);
+              }}
+            >
+              {image ? <img src={image.preview} alt="Receipt preview" /> : <IconCamera size={30} />}
+              {image ? "Choose another receipt" : "Choose, drop or paste a photo"}
+            </button>
+            <button className="primary" disabled={!image || !!busy} onClick={scan}>
+              {reused ? "Reuse receipt · no new scan" : "Scan receipt"}
+            </button>
+          </>
+        )}
+        {busy && <p role="status">{busy}</p>}
+        {error && (
+          <p role="alert" className="alert">
+            {error}
+          </p>
+        )}
+        {incoming && (
+          <div className="warning stack">
+            <p>
+              {incoming.partial ? "Partial result. " : ""}Found {incoming.rows.length} items. Your current review is
+              unchanged.
+            </p>
+            <button onClick={() => review(incoming)}>Replace review with these items</button>
+          </div>
+        )}
+        {!!rows.length && (
+          <>
+            <div className="between">
+              <h2>Review · {rows.length}</h2>
+              <button className="plain" onClick={clear}>
+                Clear review
+              </button>
+            </div>
+            {form.restored && (
+              <p className="warning">
+                Review restored. Check your inventory before adding. Any combined batches need to be selected again.
+              </p>
+            )}
+            {alreadySaved && (
+              <p className="alert">Some items are already saved. Remove those rows or clear the review.</p>
+            )}
+            {partial && (
+              <p role="alert" className="warning">
+                Partial result. Check the receipt for missing groceries before adding.
+              </p>
+            )}
+            {repeat && <p className="warning">You already added this receipt. Check for duplicate batches.</p>}
+            {rows.map((row, index) => {
+              const { matches, compatible } = choices[index];
+              const update = (next) => setRows(rows.map((r) => (r === row ? next : r)));
+              return (
+                <div className="panel stack" key={row.id}>
+                  <Fields item={row} change={update} />
+                  {!locked && !!matches.length && (
+                    <div className="warning stack">
+                      <span>
+                        Possible duplicate ·{" "}
+                        {matches
+                          .map((i) => [i.quantity, i.expiryDate || "unknown date"].filter(Boolean).join(" · "))
+                          .join(", ")}
+                      </span>
+                      {compatible.length ? (
+                        <select
+                          aria-label="Batch"
+                          value={row.combine || ""}
+                          onChange={(e) => update({ ...row, combine: e.target.value })}
+                        >
+                          <option value="">Keep separate</option>
+                          {compatible.map((i) => (
+                            <option key={i.id} value={i.id}>
+                              Combine with {i.quantity} · {i.expiryDate}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span>Keep separate. Dates, storage or quantities don’t match.</span>
+                      )}
+                    </div>
+                  )}
+                  <button
+                    className="plain alert"
+                    onClick={() => (rows.length === 1 ? clear() : setRows(rows.filter((r) => r !== row)))}
+                  >
+                    Remove from review
+                  </button>
+                </div>
+              );
+            })}
+            <button onClick={() => append([{ name: "", storage: "fridge", quantity: "1" }])}>Add another item</button>
+            <button className="primary" disabled={disabled || !!busy || !valid} onClick={submit}>
+              {repeat ? "Add this receipt again" : "Add to inventory"}
+            </button>
+          </>
+        )}
+      </fieldset>
+    </main>
   );
 }
 
-/* ── MAIN APP ── */
-function App() {
-  const [tab, setTab] = useState("pantry");
-  const [items, setItems] = useState([]);
-  const [defaultCuisine, setDefaultCuisine] = useState("any");
-  const [ready, setReady] = useState(false);
+function useRecipes(stock, cuisine, today) {
+  const [selected, setSelected] = useState(null);
+  const [cache, setCache] = useState(() => cached("ideas", []));
+  const [loading, setLoading] = useState("");
+  const [error, setError] = useState(null);
+  const [expanded, setExpanded] = useState(null);
+  const [meal, setMeal] = useState(null);
+  const first = stock.slice(0, 3).map((i) => i.id);
+  const chosen = selected ?? first;
+  const request = recipeRequest(stock, chosen, cuisine, today);
+  const active = useRef(request.key);
+  const sequence = useRef(0);
 
   useEffect(() => {
-    let unsubscribe = () => {};
-    const init = async () => {
-      try {
-        const p = await loadPrefs();
-        if (p.defaultCuisine) setDefaultCuisine(p.defaultCuisine);
-        unsubscribe = subscribeItems((data) => setItems(Array.isArray(data) ? data : []));
-      } catch (e) {
-        console.error(e);
-      } finally {
-        setReady(true);
-      }
-    };
-    init();
-    return () => unsubscribe();
-  }, []);
+    if (active.current !== request.key) {
+      active.current = request.key;
+      ++sequence.current;
+      setLoading("");
+      setError(null);
+      setExpanded(null);
+    }
+  }, [request.key]);
 
-  const lastChange = useRef(0);
-
-  const addItems = (newItems) => {
-    lastChange.current = Date.now();
-    const next = [...items, ...newItems];
-    setItems(next);
-    saveItems(next);
+  async function suggest(input, more = false) {
+    if (loading === input.key || !input.priority.length) return;
+    if (!more && cache.some((entry) => entry.key === input.key)) return;
+    const token = ++sequence.current;
+    active.current = input.key;
+    setLoading(input.key);
+    setError(null);
+    try {
+      const recipes = parseRecipes(await gemini(input.prompt, null, "recipes"));
+      if (token !== sequence.current) return;
+      const next = [{ key: input.key, recipes }, ...cache.filter((entry) => entry.key !== input.key)].slice(0, 8);
+      setCache(next);
+      store("ideas", next);
+      setExpanded(null);
+    } catch (e) {
+      if (token === sequence.current) setError(e.message);
+    } finally {
+      if (token === sequence.current) setLoading("");
+    }
+  }
+  function cook(soon) {
+    const ids = soon.slice(0, 3).map((i) => i.id);
+    setSelected(ids);
+    suggest(recipeRequest(stock, ids, cuisine, today));
+  }
+  return {
+    request,
+    stock,
+    chosen,
+    setSelected,
+    cook,
+    suggest,
+    loading: loading === request.key,
+    error,
+    recipes: cache.find((entry) => entry.key === request.key)?.recipes || [],
+    expanded,
+    setExpanded,
+    meal,
+    setMeal,
   };
-  const updateItem = (id, d) => {
-    lastChange.current = Date.now();
-    const next = id ? items.map(i => i.id===id ? {...i,...d} : i) : [...items, d];
-    setItems(next);
-    saveItems(next);
-  };
-  const deleteItem = (id) => {
-    lastChange.current = Date.now();
-    const next = items.filter(i => i.id !== id);
-    setItems(next);
-    saveItems(next);
-  };
+}
 
-  const expiringSoon = items.filter(i => daysUntil(i.expiryDate) <= 3).length;
-  const TABS = [
-    { key:"scan",     label:"Scan",      I:IconCamera },
-    { key:"pantry",   label:"Inventory", I:IconBasket },
-    { key:"recipes",  label:"Recipes",   I:IconChef   },
-    { key:"settings", label:"Settings",  I:IconGear   },
-  ];
-
-  if (!ready) return (
-    <div style={{ display:"flex", alignItems:"center", justifyContent:"center", height:"100vh", flexDirection:"column", gap:12, color:"var(--ink-3)" }}>
-      <IconLoader size={28} className="spin" />
-      <span style={{ fontSize:13 }}>Connecting…</span>
-    </div>
-  );
-
+function Cuisine({ cuisine, choose }) {
   return (
-    <div>
-      {/* Header */}
-      <div style={{ position:"sticky", top:0, padding:"14px 20px", background:"var(--paper)", borderBottom:"1px solid var(--rule-soft)", zIndex:30 }}>
-        <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between" }}>
-          <div style={{ fontSize:18, fontWeight:600, letterSpacing:"-0.01em" }}>Larder</div>
-          <div style={{ display:"inline-flex", alignItems:"center", gap:6 }}>
-            <span style={{ width:6, height:6, borderRadius:"50%", background:"var(--good)" }} className="pulse" />
-            <span style={{ fontSize:12, color:"var(--ink-3)" }}>{items.length} on hand{expiringSoon>0?` · ${expiringSoon} soon`:""}</span>
+    <label>
+      Cuisine
+      <select value={cuisine} onChange={(e) => choose(e.target.value)}>
+        {CUISINES.map((c) => (
+          <option value={c.key} key={c.key}>
+            {c.label}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+function MealReview({ meal, setMeal, disabled, locked, confirm, today }) {
+  const changed = [...meal.actions.values()].filter((a) => a.mode !== "leave");
+  return (
+    <fieldset className="stack panel" disabled={locked}>
+      <h2>What did you use?</h2>
+      <strong>{meal.title}</strong>
+      <p className="muted">Only the changes you choose will be saved.</p>
+      {meal.matches.map(({ item, ambiguous }) => {
+        const edit = meal.actions.get(item.id) || { mode: "leave", quantity: String(item.quantity ?? "") };
+        const update = (change) =>
+          setMeal({ ...meal, actions: new Map(meal.actions).set(item.id, { ...edit, ...change }) });
+        return (
+          <div key={item.id} className="stack">
+            <hr />
+            <div>
+              <b>{item.name}</b> · {item.quantity} · {storageInfo(item.storage).label} ·{" "}
+              <DateStamp item={item} today={today} />
+            </div>
+            {ambiguous && <p className="warning">Uncertain match. Check the batch before updating.</p>}
+            <select
+              aria-label={"Update " + item.name}
+              value={edit.mode}
+              onChange={(e) => update({ mode: e.target.value })}
+            >
+              <option value="leave">Leave alone</option>
+              <option value="finish">Finished</option>
+              <option value="change">Change quantity</option>
+            </select>
+            {edit.mode === "change" && (
+              <label>
+                Quantity left
+                <input value={edit.quantity} onChange={(e) => update({ quantity: e.target.value })} />
+              </label>
+            )}
           </div>
-        </div>
+        );
+      })}
+      {!meal.matches.length && <p>No matching inventory items.</p>}
+      <div className="actions">
+        <button onClick={() => setMeal(null)}>Cancel</button>
+        <button
+          className="primary"
+          disabled={disabled || !changed.length || changed.some((a) => a.mode === "change" && !a.quantity.trim())}
+          onClick={confirm}
+        >
+          Confirm update
+        </button>
       </div>
+    </fieldset>
+  );
+}
 
-      {/* Content */}
-      <div style={{ paddingBottom: 100 }}>
-        {tab==="scan"     && <ScanTab onAddItems={addItems} />}
-        {tab==="pantry"   && <PantryTab items={items} onUpdate={updateItem} onDelete={deleteItem} />}
-        {tab==="recipes"  && <RecipesTab items={items} defaultCuisine={defaultCuisine} />}
-        {tab==="settings" && <SettingsTab defaultCuisine={defaultCuisine} setDefaultCuisine={setDefaultCuisine} />}
-      </div>
-
-      {/* Tab bar */}
-      <div style={{ position:"fixed", bottom:0, left:0, right:0, maxWidth:480, margin:"0 auto", background:"rgba(250,250,249,0.95)", backdropFilter:"blur(20px)", WebkitBackdropFilter:"blur(20px)", borderTop:"1px solid var(--rule-soft)", display:"grid", gridTemplateColumns:"repeat(4,1fr)", zIndex:30, padding:"6px 0", paddingBottom:"calc(20px + env(safe-area-inset-bottom))" }}>
-        {TABS.map(({ key, label, I }) => {
-          const active = tab === key;
-          const showBadge = key === "pantry" && expiringSoon > 0;
-          return (
-            <button key={key} onClick={() => setTab(key)} style={{ background:"none", border:"none", display:"flex", flexDirection:"column", alignItems:"center", gap:5, color:active?"var(--ink)":"rgba(26,22,20,0.4)", padding:"10px 0 4px", cursor:"pointer", minHeight:52 }}>
-              <div style={{ position:"relative" }}>
-                <I size={22} sw={active?2:1.5} />
-                {showBadge && <span style={{ position:"absolute", top:-3, right:-7, background:"var(--bad)", color:"#fff", fontSize:9, fontWeight:700, borderRadius:999, padding:"1px 5px", minWidth:16, textAlign:"center", lineHeight:1.4 }}>{expiringSoon}</span>}
+function RecipesTab({ ideas, today, cuisine, choose, disabled, locked, confirm }) {
+  const {
+    request,
+    stock,
+    chosen,
+    setSelected,
+    suggest,
+    loading,
+    error,
+    recipes,
+    expanded,
+    setExpanded,
+    meal,
+    setMeal,
+  } = ideas;
+  return (
+    <main>
+      <h1>Cook</h1>
+      {meal ? (
+        <MealReview {...{ meal, setMeal, disabled, locked, confirm, today }} />
+      ) : !stock.length ? (
+        <p>No groceries available for suggestions. Check past dates or add something new.</p>
+      ) : (
+        <>
+          <div className="stack">
+            <details>
+              <summary>Choose ingredients · {request.priority.length}</summary>
+              <div className="stack">
+                {stock.map((i) => (
+                  <label className="row" key={i.id}>
+                    <input
+                      type="checkbox"
+                      checked={chosen.includes(i.id)}
+                      onChange={(e) =>
+                        setSelected(e.target.checked ? [...chosen, i.id] : chosen.filter((id) => id !== i.id))
+                      }
+                    />
+                    {i.name} · {i.quantity} <DateStamp item={i} today={today} />
+                  </label>
+                ))}
               </div>
-              <span style={{ fontSize:10, fontWeight:active?600:400, letterSpacing:"0.02em" }}>{label}</span>
+            </details>
+            <div className="wrap">
+              {request.priority.map((i) => (
+                <button key={i.id} onClick={() => setSelected(chosen.filter((id) => id !== i.id))}>
+                  {i.name}
+                  <IconClose size={14} />
+                </button>
+              ))}
+            </div>
+            <p className="muted">Ideas can include up to eight other groceries. Past dates are excluded.</p>
+            <Cuisine {...{ cuisine, choose }} />
+            <button
+              className="primary cook"
+              disabled={loading || !request.priority.length || disabled}
+              onClick={() => suggest(request, true)}
+            >
+              <IconChef />
+              {loading ? "Finding ideas…" : recipes.length ? "Suggest more" : "Suggest recipes"}
             </button>
-          );
-        })}
-      </div>
-    </div>
+            {error && (
+              <p role="alert" className="alert">
+                {error}
+              </p>
+            )}
+          </div>
+          {recipes.map((r, index) => {
+            const open = expanded === index;
+            const { names, priority, missing, matches } = matchRecipe(r, request);
+            return (
+              <article className="panel stack" key={index}>
+                <small>{r.time}</small>
+                <h2>{r.title}</h2>
+                <div>
+                  <p className="positive">Uses · {priority.join(", ") || "No priority items"}</p>
+                  <p className="muted">Missing · {missing.join(", ") || "Nothing"}</p>
+                </div>
+                <button aria-expanded={open} onClick={() => setExpanded(open ? null : index)}>
+                  {open ? "Hide details" : "Ingredients and steps"}
+                </button>
+                {open && (
+                  <div>
+                    <h3>Ingredients</h3>
+                    <ul>
+                      {names.map((name, j) => (
+                        <li key={j}>{name}</li>
+                      ))}
+                    </ul>
+                    <h3>Method</h3>
+                    <ol>
+                      {r.steps.map((s, j) => (
+                        <li key={j}>{s}</li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
+                <button
+                  className="primary"
+                  disabled={disabled || loading}
+                  onClick={() => {
+                    setMeal({ title: r.title, matches, actions: new Map() });
+                    window.scrollTo(0, 0);
+                  }}
+                >
+                  Cooked
+                </button>
+              </article>
+            );
+          })}
+        </>
+      )}
+    </main>
+  );
+}
+
+function SettingsTab({ cuisine, choose, prefsError }) {
+  const [, redraw] = useState(0);
+  return (
+    <main>
+      <h1>Settings</h1>
+      <Cuisine {...{ cuisine, choose }} />
+      {prefsError && (
+        <p className="alert" role="alert">
+          {prefsError}
+        </p>
+      )}
+      <section className="stack panel">
+        <h2>On this device</h2>
+        <p className="muted">
+          Counts since the last reset. Inventory reads include checks before saving. AI counts are requests sent to
+          your Worker.
+        </p>
+        {Object.entries({
+          reads: "Inventory reads",
+          edits: "Full-form edits",
+          failures: "Failed saves",
+          scans: "AI receipt requests",
+          recipes: "Recipe requests",
+        }).map(([key, label]) => (
+          <div className="between" key={key}>
+            {label}
+            <strong>{counts[key] || 0}</strong>
+          </div>
+        ))}
+        <button
+          onClick={() => {
+            Object.keys(counts).forEach((key) => delete counts[key]);
+            store("counts", counts);
+            redraw((n) => n + 1);
+          }}
+        >
+          Reset counts
+        </button>
+      </section>
+      <p className="muted">
+        Inventory refreshes when you open or return to Larder. Recent groceries, receipt extractions and dinner ideas
+        stay in this browser.
+      </p>
+    </main>
+  );
+}
+
+function usePreferences(ready) {
+  const [cuisine, setCuisine] = useState(() => cached("cuisine", "any"));
+  const [error, setError] = useState("");
+  const prefs = useRef(null);
+  const changed = useRef(false);
+  const saving = useRef(Promise.resolve());
+  async function load() {
+    const data = await api("/api/prefs");
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error();
+    prefs.current = data;
+    if (!changed.current && CUISINES.some((c) => c.key === data.defaultCuisine)) setCuisine(data.defaultCuisine);
+  }
+  useEffect(() => {
+    if (ready) load().catch(() => setError("Couldn’t load preferences. Using this device’s cuisine."));
+  }, [ready]);
+  function choose(value) {
+    changed.current = true;
+    setCuisine(value);
+    store("cuisine", value);
+    saving.current = saving.current
+      .then(async () => {
+        if (!prefs.current) await load();
+        prefs.current = { ...prefs.current, defaultCuisine: value };
+        await put("/api/prefs", prefs.current);
+        setError("");
+      })
+      .catch(() => setError("Cuisine saved on this device only."));
+  }
+  return { cuisine, choose, prefsError: error };
+}
+
+function App() {
+  const sync = useSyncExternalStore(inventory.subscribe, inventory.snapshot);
+  const ready = sync.items !== null;
+  const items = sync.items || [];
+  const [tab, setTab] = useState("Inventory");
+  const [today, setToday] = useState(localDate);
+  const [recent, setRecent] = useState(() => cached("recent", []));
+  const [edit, setEdit] = useState(null);
+  const [locked, setLocked] = useState(false);
+  const [undo, setUndo] = useState(() => cached("undo", null, sessionStorage));
+  useEffect(() => {
+    store("undo", undo, sessionStorage);
+  }, [undo]);
+  const prefs = usePreferences(ready);
+  const form = useGroceries(recent, today);
+  const stock = available(items, today);
+  const soon = stock.filter((i) => group(i, today) === "soon");
+  const ideas = useRecipes(stock, prefs.cuisine, today);
+  const blocked = !ready || !!sync.conflict || !!sync.saveError || locked;
+  const editing = !!(edit || ideas.meal);
+  const pending = sync.status === "Saving" || !!sync.saveError || !!sync.conflict;
+  const refreshPaused = editing || pending;
+  function go(next) {
+    setTab(next);
+    window.scrollTo(0, 0);
+  }
+
+  useEffect(() => {
+    inventory.refresh();
+  }, []);
+  useEffect(() => {
+    if (ready && !recent.length && items.length) {
+      const latest = [...items].sort((a, b) => String(a.addedDate || "").localeCompare(String(b.addedDate || "")));
+      rememberRows(latest);
+    }
+  }, [ready]);
+  useEffect(() => {
+    if (sync.saveError) {
+      count("failures");
+      window.scrollTo(0, 0);
+    }
+    if (sync.conflict) window.scrollTo(0, 0);
+  }, [sync.saveError, sync.conflict]);
+  useEffect(() => {
+    let timer;
+    function tick() {
+      clearTimeout(timer);
+      const now = new Date();
+      setToday(localDate(now));
+      timer = setTimeout(tick, new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1) - now + 100);
+    }
+    function foreground() {
+      if (document.visibilityState !== "visible") return;
+      tick();
+      if (!refreshPaused) inventory.refresh();
+    }
+    tick();
+    document.addEventListener("visibilitychange", foreground);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", foreground);
+    };
+  }, [refreshPaused]);
+  useEffect(() => {
+    if (!pending && !editing && !form.rows.length) return;
+    function warn(e) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [pending, editing, form.rows.length]);
+
+  function rememberRows(rows) {
+    const next = remember(recent, rows);
+    setRecent(next);
+    store("recent", next);
+  }
+  async function save(transform, done) {
+    if (blocked) return;
+    setLocked(true);
+    const saved = await inventory.change(transform);
+    if (saved) done();
+    else {
+      setEdit(null);
+      ideas.setMeal(null);
+    }
+    setLocked(false);
+  }
+  function submit() {
+    if (form.repeat && !window.confirm("Add the same receipt again?")) return;
+    const rows = form.rows.map((row) => ({ ...row, name: row.name.trim(), addedDate: new Date().toISOString() }));
+    save(
+      (current) => reviewBatches(current, rows).items,
+      () => {
+        rememberRows(rows);
+        form.confirmed();
+        go("Inventory");
+      },
+    );
+  }
+  function saveEdit() {
+    const item = { ...edit, name: edit.name.trim() };
+    delete item.combine;
+    save(
+      (current) => current.map((i) => (i.id === item.id ? item : i)),
+      () => {
+        count("edits");
+        rememberRows([item]);
+        setEdit(null);
+      },
+    );
+  }
+  function confirm() {
+    save(
+      (current) => applyMeal(current, ideas.meal.actions),
+      () => {
+        ideas.setMeal(null);
+        go("Inventory");
+      },
+    );
+  }
+  function finish(item) {
+    const index = items.indexOf(item);
+    inventory
+      .change((current) => current.filter((i) => i.id !== item.id))
+      .then((saved) => {
+        if (!saved) return;
+        const info = { item, index };
+        setUndo(info);
+      });
+  }
+  function restore() {
+    save(
+      (current) => {
+        if (current.some((i) => i.id === undo.item.id)) return current;
+        const next = [...current];
+        next.splice(undo.index, 0, undo.item);
+        return next;
+      },
+      () => setUndo(null),
+    );
+  }
+  const disabled = blocked || editing || sync.status === "Saving";
+  const status = sync.reading
+    ? ready
+      ? "Refreshing…"
+      : "Loading…"
+    : sync.readError
+      ? ready
+        ? "Refresh failed"
+        : "Load failed"
+      : sync.status;
+  return (
+    <>
+      <header className="row">
+        <span className="brand">
+          <img src="/icon.png" width="31" height="31" alt="" />
+          Larder
+        </span>
+        <span role="status" className={"muted " + (sync.saveError || sync.readError ? "alert" : "")}>
+          {status}
+        </span>
+        <button
+          className="plain"
+          aria-label="Refresh"
+          disabled={refreshPaused || sync.reading}
+          onClick={inventory.refresh}
+        >
+          <Refresh />
+        </button>
+        <button className="plain" aria-label="Settings" onClick={() => go("Settings")}>
+          <IconGear />
+        </button>
+      </header>
+      {sync.readError && (
+        <div className="notice between" role="alert">
+          <span>
+            {ready ? "Couldn’t refresh. Showing last known inventory." : "Couldn’t load inventory."} {sync.readError}
+          </span>
+          <button disabled={refreshPaused} onClick={inventory.refresh}>
+            Retry
+          </button>
+        </div>
+      )}
+      {sync.saveError && (
+        <div className="notice between" role="alert">
+          <span>Couldn’t save · {sync.saveError}</span>
+          <button onClick={inventory.retry}>Retry</button>
+        </div>
+      )}
+      {sync.conflict && <Conflict sync={sync} />}
+      {editing && ((edit && tab !== "Inventory") || (ideas.meal && tab !== "Cook")) && (
+        <div className="notice between">
+          Finish your open edit to save other changes.
+          <button onClick={() => go(edit ? "Inventory" : "Cook")}>Return</button>
+        </div>
+      )}
+      {!ready && !sync.readError && <main>Loading inventory…</main>}
+      {ready && tab === "Inventory" && (
+        <PantryTab
+          {...{ items, today, soon, finish, edit, setEdit, saveEdit }}
+          disabled={blocked || !!ideas.meal}
+          canEdit={!sync.reading && !pending}
+          add={() => go("Add")}
+          cook={() => {
+            go("Cook");
+            ideas.cook(soon);
+          }}
+        />
+      )}
+      {tab === "Add" && <ScanTab {...{ form, items, recent: ready ? recent : [], submit, disabled, locked }} />}
+      {ready && tab === "Cook" && (
+        <RecipesTab
+          {...{ ideas, today, locked, confirm, ...prefs }}
+          disabled={blocked || !!edit || sync.reading || pending}
+        />
+      )}
+      {tab === "Settings" && <SettingsTab {...prefs} />}
+      {ready && undo && !items.some((i) => i.id === undo.item.id) && (
+        <div className="undo between" role="status">
+          <span>Finished · {undo.item.name}</span>
+          <button disabled={disabled} onClick={restore}>
+            Undo
+          </button>
+          <button className="plain" aria-label="Dismiss" onClick={() => setUndo(null)}>
+            <IconClose />
+          </button>
+        </div>
+      )}
+      <nav className="actions">
+        {[
+          ["Inventory", IconBasket],
+          ["Add", IconPlus],
+          ["Cook", IconChef],
+        ].map(([label, Icon]) => (
+          <button key={label} aria-current={tab === label ? "page" : undefined} onClick={() => go(label)}>
+            <Icon />
+            {label}
+            {label === "Inventory" && soon.length > 0 && <b aria-label="Use soon">{soon.length}</b>}
+            {label === "Add" && form.rows.length > 0 && <b aria-label="In review">{form.rows.length}</b>}
+          </button>
+        ))}
+      </nav>
+    </>
   );
 }
 

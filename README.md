@@ -43,12 +43,33 @@ Vercel will run `npm run build` and publish `dist/`. The build writes only the W
 
 After Vercel gives you a production domain, you can optionally replace `ALLOWED_ORIGIN = "*"` in your local `worker/wrangler.toml` with that exact origin and redeploy the Worker.
 
+## Using Larder
+
+- **Inventory** shows up to three groceries due today through four days ahead in local time. Choose **Review dates** for past dates. Undated groceries have a separate filter. Tap **Finished** to remove an item or **Undo** to restore the last one. Use the pencil for free-text quantities.
+- **Add** supports recent groceries, manual entry and simple pasted lists without AI. Choose the AI action for messy receipt text or scan a photo. Review names, quantities, storage and dates before adding. Different dates stay in separate batches. Changing storage clears a suggested date.
+- **Cook with these** starts with up to three priority groceries. Cook lets you change that selection and cuisine. One request includes the selected groceries and up to eight supporting ingredients. Past dates are excluded. **Suggest more** requests fresh ideas. **Cooked** opens a review with every item initially unchanged.
+
+Inventory refreshes on open, return to the foreground and manual refresh. Each save checks the last confirmed inventory against a fresh read before replacing the array. Save retries reuse the pending inventory. When a conflict is visible, review both versions before deciding which to keep. KV still replaces the whole array. Two devices writing simultaneously can overwrite each other.
+
+The browser remembers up to 24 recent groceries, 20 completed receipt extractions keyed by a local image fingerprint and scanner version, 100 added receipt fingerprints, and eight sets of recipe ideas. Photos aren't stored in the cache. Add reviews and the last Undo are kept in session storage. After reloading, check the restored review against Inventory and reselect any batch combinations. Keep the page open until a pending save finishes.
+
+For a one-week check, reset the counters in **Settings** and compare one shelf with Inventory at the start and end. Record missing or stale groceries alongside full-form edits, failed saves, inventory reads, receipt requests and recipe requests. Counts stay on the device. AI counts measure requests from the browser. The Worker can retry once for a transient service failure, so these counts cannot establish provider billing.
+
 ## Local checks
 
+Use Node 22. The shell, inventory and Worker tests use built-in Node modules and mocked services.
+
 ```bash
-LARDER_API_URL=https://example.workers.dev npm run build
 npm run check
 node --check worker/src/index.js
+```
+
+Run the phone-sized browser test in a disposable checkout with Google Chrome installed. The build replaces `dist/`. The test intercepts the app, library and API requests locally.
+
+```bash
+npm ci
+LARDER_API_URL=https://placeholder.workers.dev npm run build
+npm run check:mobile
 ```
 
 ## Account ownership
